@@ -1,0 +1,308 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Yoga Pose — Live Frontend (Flask + MediaPipe JS)</title>
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <link rel="stylesheet" href="/static/styles.css">
+  <!-- MediaPipe JS (Option A stable build) -->
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/pose@0.5.1675469404/pose.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils@0.3.1675469404/camera_utils.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils@0.3.1675469404/drawing_utils.js"></script>
+</head>
+<body>
+  <div class="app">
+    <div class="card left" style="position:relative">
+      <div style="position:relative;">
+        <video id="video" autoplay playsinline muted></video>
+        <canvas id="overlay"></canvas>
+      </div>
+
+      <div class="controls-row" style="margin-top:10px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+        <button id="btnStart" class="primary">Start Webcam</button>
+        <button id="btnStop" disabled>Stop</button>
+
+        <label class="small">Mode:
+          <select id="modeSelect">
+            <option value="predict_mlp">MLP</option>
+            <option value="predict_hybrid">Hybrid</option>
+          </select>
+        </label>
+
+        <label class="small">Interval(ms):
+          <input id="intervalInput" type="number" value="600" min="200" max="2000" step="50" style="width:90px"/>
+        </label>
+
+        <div style="display:flex;gap:8px;align-items:center;margin-left:auto">
+          <label class="small">Weight(kg)</label>
+          <input id="weight" type="number" min="30" max="200" value="70" style="width:70px">
+        </div>
+      </div>
+
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-top:12px">
+        <div>
+          <div id="poseName" style="font-weight:700;font-size:18px">—</div>
+          <div id="poseSub" class="small">Confidence —</div>
+        </div>
+        <div style="text-align:right">
+          <div id="holdTime" style="font-weight:700;font-size:16px">Hold: 0.0s</div>
+          <div id="calories" style="font-weight:700;color:#ffd166">0 kcal</div>
+        </div>
+      </div>
+
+      <div style="margin-top:12px">
+        <div class="small">Progress</div>
+        <div class="progress" style="margin-top:6px"><div id="progressFill" class="progress-fill"></div></div>
+      </div>
+    </div>
+
+    <div class="card right">
+      <div class="tile">
+        <div class="small">Backend URL</div>
+        <input id="apiBase" value="http://127.0.0.1:5000" style="width:100%;padding:8px;border-radius:6px"/>
+        <div class="small" style="margin-top:6px">Select MLP or Hybrid in the Mode selector above. Ensure Flask is running on the URL you set.</div>
+      </div>
+
+      <div class="tile">
+        <div class="small">Raw JSON (latest)</div>
+        <pre id="rawJSON" class="debug">—</pre>
+      </div>
+
+      <div class="tile">
+        <div class="small">Landmarks (client)</div>
+        <pre id="landmarksJSON" class="debug">—</pre>
+      </div>
+    </div>
+  </div>
+
+<script>
+/* ---------- DOM ---------- */
+const VIDEO = document.getElementById('video');
+const OVERLAY = document.getElementById('overlay');
+const OCTX = OVERLAY.getContext('2d');
+const BTN_START = document.getElementById('btnStart');
+const BTN_STOP  = document.getElementById('btnStop');
+const INTERVAL_INPUT = document.getElementById('intervalInput');
+const API_BASE_EL = document.getElementById('apiBase');
+const MODE_SELECT = document.getElementById('modeSelect');
+const WEIGHT_INPUT = document.getElementById('weight');
+
+const POSE_NAME = document.getElementById('poseName');
+const POSE_SUB = document.getElementById('poseSub');
+const PROGRESS_FILL = document.getElementById('progressFill');
+const RAW_JSON = document.getElementById('rawJSON');
+const LANDMARKS_JSON = document.getElementById('landmarksJSON');
+const HOLD_TIME_EL = document.getElementById('holdTime');
+const CALORIES_EL = document.getElementById('calories');
+
+let captureInterval = Number(INTERVAL_INPUT.value);
+INTERVAL_INPUT.addEventListener('change', ()=> captureInterval = Number(INTERVAL_INPUT.value));
+
+/* ---------- state ---------- */
+let camera = null;
+let pose = null;
+let lastSendTs = 0;
+let stableLabel = null;
+let stableStart = null;
+let accumulatedCalories = 0;
+let labelHistory = [];
+const SMOOTH_WINDOW = 6;
+
+/* MET per pose */
+const POSE_MET = {downdog:3.0, goddess:2.8, plank:3.5, tree:2.5, warrior2:3.0, unknown:3.3};
+
+/* ---------- helpers ---------- */
+function resizeOverlay(){
+  OVERLAY.width = VIDEO.clientWidth;
+  OVERLAY.height = VIDEO.clientHeight;
+  OVERLAY.style.width = VIDEO.clientWidth + 'px';
+  OVERLAY.style.height = VIDEO.clientHeight + 'px';
+}
+VIDEO.addEventListener('loadedmetadata', resizeOverlay);
+window.addEventListener('resize', resizeOverlay);
+
+function drawLandmarksAndSkeleton(landmarks){
+  const ctx = OCTX;
+  ctx.clearRect(0,0,OVERLAY.width,OVERLAY.height);
+  if(!landmarks || landmarks.length===0) return;
+  // use MediaPipe drawing utilities to draw connectors & landmarks
+  // drawing_utils functions are global from CDN: drawConnectors, drawLandmarks, and POSE_CONNECTIONS constant
+  try {
+    // convert to the form expected by drawConnectors (array of {x,y})
+    drawConnectors(ctx, landmarks, POSE_CONNECTIONS, {color: '#10b981', lineWidth: 2});
+    drawLandmarks(ctx, landmarks, {color: '#00d0ff', lineWidth: 1});
+  } catch (e) {
+    // fallback: simple drawing
+    const w = OVERLAY.width, h = OVERLAY.height;
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = 'rgba(16,185,129,0.95)';
+    for(const pair of [[11,13],[13,15],[12,14],[14,16],[11,12],[23,24],[11,23],[12,24]]) {
+      const a = landmarks[pair[0]], b = landmarks[pair[1]];
+      if(!a||!b) continue;
+      if(a.visibility < 0.12 || b.visibility < 0.12) continue;
+      ctx.beginPath();
+      ctx.moveTo(a.x * w, a.y * h);
+      ctx.lineTo(b.x * w, b.y * h);
+      ctx.stroke();
+    }
+    for(let i=0;i<landmarks.length;i++){
+      const p = landmarks[i];
+      if(!p || p.visibility < 0.12) continue;
+      ctx.beginPath();
+      ctx.fillStyle = '#00d0ff';
+      ctx.arc(p.x * w, p.y * h, 4, 0, Math.PI*2);
+      ctx.fill();
+    }
+  }
+}
+
+/* convert MP landmarks array to plain objects */
+function lmToPlain(landmarks){
+  return landmarks.map(l => ({x:l.x, y:l.y, z:l.z, visibility:l.visibility}));
+}
+
+/* send landmarks JSON to backend. returns parsed JSON or {error} */
+async function sendLandmarksToBackend(landmarks) {
+  const base = API_BASE_EL.value.trim();
+  if(!base) return null;
+  const endpoint = base + (base.endsWith('/') ? '' : '/') + MODE_SELECT.value;
+  try {
+    const resp = await fetch(endpoint, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ landmarks })
+    });
+    return await resp.json();
+  } catch (err) {
+    return { error: err.message };
+  }
+}
+
+/* ---------- MediaPipe result handler ---------- */
+async function onResults(results) {
+  resizeOverlay();
+
+  const rawLm = results.poseLandmarks ? Array.from(results.poseLandmarks) : [];
+  const plain = rawLm.length ? lmToPlain(rawLm) : [];
+  drawLandmarksAndSkeleton(rawLm); // pass results.poseLandmarks directly to drawing utils
+  LANDMARKS_JSON.textContent = plain.length ? JSON.stringify(plain.slice(0,33), null, 2) : '—';
+
+  // throttle sending
+  const now = performance.now();
+  if(now - lastSendTs < captureInterval) return;
+  lastSendTs = now;
+
+  if(!plain || plain.length < 33) {
+    POSE_NAME.textContent = 'Show full body';
+    POSE_SUB.textContent = '';
+    return;
+  }
+
+  // send
+  const json = await sendLandmarksToBackend(plain);
+  RAW_JSON.textContent = JSON.stringify(json, null, 2);
+
+  if(!json || json.error) {
+    POSE_NAME.textContent = '—';
+    POSE_SUB.textContent = json && json.error ? json.error : 'no backend';
+    PROGRESS_FILL.style.width = '0%';
+    return;
+  }
+
+  const poseName = json.pose || 'unknown';
+  const conf = Number(json.confidence || 0);
+
+  // smoothing
+  labelHistory.push(poseName);
+  if(labelHistory.length > SMOOTH_WINDOW) labelHistory.shift();
+  const counts = {};
+  for(const l of labelHistory) counts[l] = (counts[l]||0) + 1;
+  const winner = Object.entries(counts).sort((a,b)=>b[1]-a[1])[0][0];
+
+  if(winner !== stableLabel) {
+    stableLabel = winner;
+    stableStart = performance.now();
+  }
+  const holdSecs = stableStart ? (performance.now() - stableStart)/1000 : 0;
+  HOLD_TIME_EL.textContent = `Hold: ${holdSecs.toFixed(1)}s`;
+
+  // update UI
+  POSE_NAME.textContent = winner;
+  POSE_SUB.textContent = `Confidence ${(conf*100).toFixed(1)}%`;
+  PROGRESS_FILL.style.width = Math.min(1, conf) * 100 + '%';
+
+  // calories
+  const met = POSE_MET[winner] || POSE_MET['unknown'];
+  const weightKg = Math.max(30, Number(WEIGHT_INPUT.value) || 70);
+  const kcal_per_min = met * 3.5 * weightKg / 200;
+  const kcal_per_sec = kcal_per_min / 60;
+  accumulatedCalories += kcal_per_sec * (captureInterval / 1000);
+  CALORIES_EL.textContent = `${accumulatedCalories.toFixed(2)} kcal`;
+}
+
+/* ---------- camera start/stop ---------- */
+function startCamera() {
+  try {
+    // Construct Pose correctly for v0.5 (NOT Pose.Pose)
+    pose = new Pose({
+      locateFile: file => `https://cdn.jsdelivr.net/npm/@mediapipe/pose@0.5.1675469404/${file}`
+    });
+
+    pose.setOptions({
+      modelComplexity: 1,
+      smoothLandmarks: true,
+      minDetectionConfidence: 0.5,
+      minTrackingConfidence: 0.5
+    });
+
+    pose.onResults(onResults);
+
+    // ensure video element allowed autoplay
+    VIDEO.muted = true;
+    VIDEO.playsInline = true;
+    VIDEO.autoplay = true;
+
+    // Camera from camera_utils is a global Camera constructor
+    camera = new Camera(VIDEO, {
+      onFrame: async () => {
+        await pose.send({ image: VIDEO });
+      },
+      width: 640,
+      height: 480
+    });
+    camera.start();
+
+    BTN_START.disabled = true;
+    BTN_STOP.disabled = false;
+  } catch (err) {
+    console.error("startCamera error:", err);
+    alert("Could not start camera: " + (err && err.message ? err.message : err));
+  }
+}
+
+function stopCamera(){
+  try {
+    if(camera) camera.stop();
+    if(pose) pose.close();
+  } catch(e){ console.warn(e); }
+  BTN_START.disabled = false;
+  BTN_STOP.disabled = true;
+  // reset UI
+  stableLabel = null; stableStart = null; labelHistory = []; accumulatedCalories = 0;
+  POSE_NAME.textContent = '—'; POSE_SUB.textContent = 'Stopped';
+  PROGRESS_FILL.style.width = '0%';
+  CALORIES_EL.textContent = '0 kcal';
+  HOLD_TIME_EL.textContent = 'Hold: 0.0s';
+  LANDMARKS_JSON.textContent = '—';
+  RAW_JSON.textContent = '—';
+}
+
+BTN_START.addEventListener('click', startCamera);
+BTN_STOP.addEventListener('click', stopCamera);
+
+/* ---------- quick console helper ---------- */
+window.addEventListener('error', (e) => console.error("Window error:", e.message, e.error));
+
+</script>
+</body>
+</html>
