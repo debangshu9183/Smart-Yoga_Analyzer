@@ -21,7 +21,7 @@ class_names = ["downdog", "goddess", "plank", "tree", "warrior2"]
 # STREAMLIT PAGE
 # ----------------------------------------------------------
 st.set_page_config(page_title="Yoga Pose Detection", layout="wide")
-st.title("🧘 Real-Time Yoga Pose Detection (MLP + Mediapipe)")
+st.title(" Real-Time Yoga Pose Detection (MLP + Mediapipe)")
 st.markdown("Press **Start Camera** to begin.")
 
 start_btn = st.button("Start Camera")
